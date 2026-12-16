@@ -13,7 +13,7 @@ Not TorchScript compatible; FX traceable with 'eager' and 'sdpa' backends.
 """
 from functools import partial
 import inspect
-from typing import Any, Callable, Dict, Optional, Tuple, Type, Union
+from typing import Any, Callable, Dict, Iterable, Optional, Tuple, Type, Union
 
 import torch
 import torch.nn as nn
@@ -22,7 +22,9 @@ import torch.nn.functional as F
 from ._fx import register_notrace_function
 from .attention import Attention, AttentionRope, maybe_add_mask, resolve_self_attn_mask
 from .config import is_scriptable, use_fused_attn
+from .diff_attention import DiffAttention
 from .pos_embed_sincos import apply_rot_embed_cat
+from .typing import disable_compiler
 
 __all__ = [
     'ATTN_BACKENDS',
@@ -34,11 +36,11 @@ __all__ = [
     'has_flex',
     'resolve_attn_backend',
     'dispatch_attention',
+    'apply_attn_backend',
     'set_attn_backend',
     'AttentionFlex',
     'get_self_attn',
     'create_self_attn',
-    'rope_num_prefix_tokens',
     'VarlenMeta',
     'build_varlen_meta',
     'pack_tokens',
@@ -72,6 +74,9 @@ except ImportError:
     has_varlen = False
     has_varlen_gqa = False
 
+# Intentionally check only import availability here. Opt-in NaFlex 'flex' requires PyTorch >= 2.6.
+# PyTorch 2.5.1 exposes FlexAttention but rounds lengths up to BLOCK_SIZE before calling mask_mod,
+# which can index past the NaFlex validity mask.
 try:
     from torch.nn.attention.flex_attention import BlockMask, create_block_mask, flex_attention
     has_flex = True
@@ -84,7 +89,7 @@ except ImportError:
 
 @torch.fx.wrap
 @register_notrace_function
-def rope_num_prefix_tokens(rope: torch.Tensor, num_tokens: int, num_prefix_tokens: int) -> int:
+def _rope_num_prefix_tokens(rope: torch.Tensor, num_tokens: int, num_prefix_tokens: int) -> int:
     """Number of leading tokens to exclude from RoPE.
 
     A RoPE tensor covering all tokens (e.g. packed varlen sequences with identity rows at
@@ -150,9 +155,6 @@ def unpack_tokens(x: torch.Tensor, meta: VarlenMeta) -> torch.Tensor:
     return out.reshape(meta.batch_size, meta.seq_len, *x.shape[1:])
 
 
-_compiler_disable = torch.compiler.disable if hasattr(torch, 'compiler') else (lambda fn: fn)
-
-
 def _build_flex_padding_mask_impl(
         valid: torch.Tensor,
         num_prefix_tokens: int = 0,
@@ -181,7 +183,7 @@ def _build_flex_padding_mask_impl(
     return create_block_mask(mask_mod, B, None, N, N, device=valid.device)
 
 
-@_compiler_disable
+@disable_compiler
 def build_flex_padding_mask(
         valid: torch.Tensor,
         num_prefix_tokens: int = 0,
@@ -245,10 +247,7 @@ def _get_compiled_flex_mask():
 
 def _expand_kv(q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
     groups = q.shape[1] // k.shape[1]
-    if groups > 1:
-        k = k.repeat_interleave(groups, dim=1)
-        v = v.repeat_interleave(groups, dim=1)
-    return k, v
+    return k.repeat_interleave(groups, dim=1), v.repeat_interleave(groups, dim=1)
 
 
 def resolve_attn_backend(backend: Optional[str] = None) -> str:
@@ -280,12 +279,15 @@ def dispatch_attention(
         scale: Optional[float] = None,
         enable_gqa: bool = False,
 ) -> torch.Tensor:
-    """Dispatch fused attention by backend name over [B, H, N, D] q / k / v.
+    """Dispatch 'sdpa', 'varlen' or 'flex' attention over [B, H, N, D] q / k / v.
 
     For 'varlen' and 'flex', falls back to F.scaled_dot_product_attention when given
     unmasked (None) or dense Tensor masks (e.g. 2D image inputs, CPU / fp32 eval fallback,
     or caller-supplied dense masks). Mismatched structured masks raise TypeError.
     """
+    if backend not in ('sdpa', 'varlen', 'flex'):
+        raise ValueError(f"Expected a fused attention backend ('sdpa', 'varlen', 'flex'), got {backend!r}.")
+
     if backend == 'varlen' and isinstance(attn_mask, VarlenMeta):
         # packed: B == 1, [1, H, T, D] -> [T, H, D]
         assert q.shape[0] == 1, 'varlen attention expects packed [1, H, T, D] inputs'
@@ -319,39 +321,44 @@ def dispatch_attention(
     if isinstance(attn_mask, VarlenMeta) or _is_block_mask(attn_mask):
         raise TypeError(f'{type(attn_mask).__name__} attn_mask is not supported by attn_backend={backend!r}.')
 
-    # Future dense backends (e.g. 'flash', 'sdpa_cudnn', 'xformers') dispatch on `backend` here.
-
-    if enable_gqa and has_sdpa_gqa:
-        return F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=attn_mask,
-            dropout_p=dropout_p,
-            is_causal=is_causal,
-            scale=scale,
-            enable_gqa=True,
-        )
+    # PyTorch 2.0 SDPA does not accept the scale keyword.
+    sdpa_kwargs = dict(attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal)
+    if scale is not None:
+        sdpa_kwargs['scale'] = scale
     if enable_gqa:
-        k, v = _expand_kv(q, k, v)
-    return F.scaled_dot_product_attention(
-        q, k, v,
-        attn_mask=attn_mask,
-        dropout_p=dropout_p,
-        is_causal=is_causal,
-        scale=scale,
-    )
+        if has_sdpa_gqa:
+            sdpa_kwargs['enable_gqa'] = True
+        else:
+            k, v = _expand_kv(q, k, v)
+    # FIXME remove when min PyTorch >= 2.9, earlier SDPA bindings reject FX Proxy for is_causal.
+    if isinstance(is_causal, torch.fx.Proxy):
+        return torch.overrides.handle_torch_function(
+            F.scaled_dot_product_attention, (is_causal,), q, k, v, **sdpa_kwargs)
+    return F.scaled_dot_product_attention(q, k, v, **sdpa_kwargs)
+
+
+def apply_attn_backend(
+        modules: Iterable[nn.Module],
+        backend: str,
+        attn_pool: Optional[nn.Module] = None,
+) -> None:
+    """Apply a resolved backend to the supplied modules and optional dense attention pool.
+
+    Use `set_attn_backend` to switch a whole model with its backend-specific checks.
+    """
+    for module in modules:
+        if hasattr(module, 'set_attn_backend'):
+            module.set_attn_backend(backend)
+        elif hasattr(module, 'fused_attn'):
+            module.fused_attn = backend != 'eager'
+    if attn_pool is not None and hasattr(attn_pool, 'fused_attn'):
+        attn_pool.fused_attn = backend != 'eager'
 
 
 def set_attn_backend(model: nn.Module, backend: Optional[str]) -> None:
     """Set attention backend on a model and its attention submodules."""
-    resolved = resolve_attn_backend(backend)
-    if hasattr(model, 'set_attn_backend'):
-        model.set_attn_backend(resolved)
-        return
-    for m in model.modules():
-        if hasattr(m, 'set_attn_backend'):
-            m.set_attn_backend(resolved)
-        elif hasattr(m, 'fused_attn'):
-            m.fused_attn = resolved != 'eager'
+    modules = (model,) if hasattr(model, 'set_attn_backend') else model.modules()
+    apply_attn_backend(modules, resolve_attn_backend(backend))
 
 
 class AttentionFlex(nn.Module):
@@ -559,7 +566,7 @@ class AttentionFlex(nn.Module):
         q, k = self.q_norm(q), self.k_norm(k)
 
         if rope is not None:
-            npt = rope_num_prefix_tokens(rope, N, self.num_prefix_tokens)
+            npt = _rope_num_prefix_tokens(rope, N, self.num_prefix_tokens)
             half = self.rotate_half
             q = torch.cat([q[:, :, :npt, :], apply_rot_embed_cat(q[:, :, npt:, :], rope, half=half)], dim=2)
             k = torch.cat([k[:, :, :npt, :], apply_rot_embed_cat(k[:, :, npt:, :], rope, half=half)], dim=2)
@@ -578,26 +585,6 @@ class AttentionFlex(nn.Module):
             attn = attn.softmax(dim=-1)
             attn = self.attn_drop(attn)
             x = attn @ v
-        elif backend == 'sdpa':
-            dropout_p = self.attn_drop.p if self.training else 0.
-            if enable_gqa and has_sdpa_gqa:
-                x = F.scaled_dot_product_attention(
-                    q, k, v,
-                    attn_mask=attn_mask,
-                    dropout_p=dropout_p,
-                    is_causal=is_causal,
-                    enable_gqa=True,
-                )
-            else:
-                if enable_gqa:
-                    k = k.repeat_interleave(self.num_kv_groups, dim=1)
-                    v = v.repeat_interleave(self.num_kv_groups, dim=1)
-                x = F.scaled_dot_product_attention(
-                    q, k, v,
-                    attn_mask=attn_mask,
-                    dropout_p=dropout_p,
-                    is_causal=is_causal,
-                )
         else:
             dropout_p = self.attn_drop.p if self.training else 0.
             x = dispatch_attention(
@@ -650,52 +637,40 @@ def get_self_attn(
     if explicit is None and attn_type is not None and not isinstance(attn_type, str):
         explicit = attn_type
     if explicit is not None:
-        is_flex = explicit is AttentionFlex or (isinstance(explicit, partial) and explicit.func is AttentionFlex)
-        if is_flex:
-            if is_scriptable():
-                raise RuntimeError(
-                    'AttentionFlex is not TorchScript-compatible; use set_scriptable(False) or legacy attention.'
-                )
-            existing_kw = explicit.keywords if isinstance(explicit, partial) else {}
-            flex_kwargs: Dict[str, Any] = {}
-            if type_name == 'eva' and 'k_bias' not in existing_kw:
-                flex_kwargs['k_bias'] = False
-            if resolved_backend is not None and existing_kw.get('attn_backend') != resolved_backend:
-                flex_kwargs['attn_backend'] = resolved_backend
-            return partial(explicit, **flex_kwargs) if flex_kwargs else explicit
-        if resolved_backend in ('varlen', 'flex'):
-            raise ValueError(f"attn_backend={resolved_backend!r} requires AttentionFlex, not {explicit!r}.")
-        return explicit
-
-    layer_name = (attn_layer or '').lower()
-
-    if layer_name == 'diff' or type_name == 'diff':
-        if resolved_backend in ('varlen', 'flex'):
-            raise ValueError(f"attn_backend={resolved_backend!r} requires AttentionFlex, not DiffAttention.")
-        from .diff_attention import DiffAttention
-        return DiffAttention
-
-    if layer_name in ('legacy', 'attn') or type_name == 'legacy':
-        use_flex = False
-    elif layer_name == 'flex' or type_name == 'flex':
+        base = explicit.func if isinstance(explicit, partial) else explicit
+        if base is not AttentionFlex:
+            if resolved_backend in ('varlen', 'flex'):
+                raise ValueError(f"attn_backend={resolved_backend!r} requires AttentionFlex, not {explicit!r}.")
+            return explicit
         use_flex = True
-    elif layer_name not in ('', 'standard'):
-        raise ValueError(f"Unknown attn_layer {attn_layer!r}.")
-
-    if use_flex is None:
-        use_flex = False if is_scriptable() else (resolved_backend is not None)
+    else:
+        layer_name = (attn_layer or '').lower()
+        if layer_name == 'diff' or type_name == 'diff':
+            if resolved_backend in ('varlen', 'flex'):
+                raise ValueError(f"attn_backend={resolved_backend!r} requires AttentionFlex, not DiffAttention.")
+            return DiffAttention
+        if layer_name in ('legacy', 'attn') or type_name == 'legacy':
+            use_flex = False
+        elif layer_name == 'flex' or type_name == 'flex':
+            use_flex = True
+        elif layer_name not in ('', 'standard'):
+            raise ValueError(f"Unknown attn_layer {attn_layer!r}.")
+        if use_flex is None:
+            use_flex = resolved_backend is not None and not is_scriptable()
 
     if use_flex:
         if is_scriptable():
             raise RuntimeError(
                 'AttentionFlex is not TorchScript-compatible; use set_scriptable(False) or legacy attention.'
             )
+        constructor = explicit or AttentionFlex
+        existing_kw = constructor.keywords if isinstance(constructor, partial) else {}
         flex_kwargs: Dict[str, Any] = {}
-        if type_name == 'eva':
+        if type_name == 'eva' and 'k_bias' not in existing_kw:
             flex_kwargs['k_bias'] = False
-        if resolved_backend is not None:
+        if resolved_backend is not None and existing_kw.get('attn_backend') != resolved_backend:
             flex_kwargs['attn_backend'] = resolved_backend
-        return partial(AttentionFlex, **flex_kwargs) if flex_kwargs else AttentionFlex
+        return partial(constructor, **flex_kwargs) if flex_kwargs else constructor
 
     if resolved_backend in ('varlen', 'flex'):
         if is_scriptable():
@@ -725,6 +700,11 @@ def create_self_attn(
 ) -> nn.Module:
     """Create a self-attention module via `get_self_attn`."""
     attn_cls = get_self_attn(attn_type, attn_layer=attn_layer, attn_backend=attn_backend, use_flex=use_flex)
-    if isinstance(attn_cls, type) and attn_cls.__name__ == 'DiffAttention':
+    if isinstance(attn_cls, type) and issubclass(attn_cls, DiffAttention):
+        if attn_type in ('eva', 'rope'):
+            raise ValueError(f"DiffAttention is not supported with attn_type={attn_type!r}.")
         kwargs['depth'] = depth
-    return attn_cls(dim, num_heads=num_heads, **kwargs)
+    attn = attn_cls(dim, num_heads=num_heads, **kwargs)
+    if attn_backend is not None and not hasattr(attn, 'attn_backend') and hasattr(attn, 'fused_attn'):
+        attn.fused_attn = resolve_attn_backend(attn_backend) != 'eager'
+    return attn

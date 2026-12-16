@@ -524,24 +524,12 @@ def test_convert_splitbn_norm_act():
     assert model.train()(x).min() >= 0
 
 
-def test_attention_flex_parity_fx_and_validation():
-    from timm.layers import (
-        Attention,
-        AttentionFlex,
-        AttentionRope,
-        build_flex_padding_mask,
-        build_varlen_meta,
-        get_self_attn,
-        set_attn_backend,
-    )
-    from timm.layers.attention_flex import has_flex, has_sdpa, has_varlen
-    from timm.models._features_fx import get_graph_node_names
+def test_attention_flex_parity():
+    from timm.layers import Attention, AttentionFlex, AttentionRope, set_attn_backend
     from timm.models.eva import EvaAttention
 
     torch.manual_seed(0)
     x = torch.randn(2, 8, 64)
-    rope = torch.randn(2, 1, 7, 32)
-    mask = torch.zeros(2, 1, 8, 8)
 
     # State dict & output parity with Attention, AttentionRope (GQA/MQA), and EvaAttention (fused/unfused)
     cases = [
@@ -575,12 +563,22 @@ def test_attention_flex_parity_fx_and_validation():
             y_eager = m(x)
         torch.testing.assert_close(y_default, y_eager, atol=1e-5, rtol=1e-5)
 
-    # FX tracing (raw symbolic_trace + timm graph extraction preserving attn.softmax / attn.attn_drop)
+
+def test_attention_flex_fx():
+    from timm.layers import AttentionFlex
+    from timm.layers.attention_flex import has_sdpa
+    from timm.models._features_fx import get_graph_node_names
+
+    x = torch.randn(2, 8, 64)
+    rope = torch.randn(2, 1, 7, 32)
+    mask = torch.zeros(2, 1, 8, 8)
     fx_backends = ('eager', 'sdpa') if has_sdpa else ('eager',)
     for backend in fx_backends:
         m = AttentionFlex(64, num_heads=4, num_kv_heads=2, qkv_fused=False, attn_backend=backend).eval()
         gm_no_rope = torch.fx.symbolic_trace(m, concrete_args={'rope': None})
         gm_rope = torch.fx.symbolic_trace(m)
+        if backend == 'sdpa':
+            assert any(n.target is nn.functional.scaled_dot_product_attention for n in gm_no_rope.graph.nodes)
         with torch.no_grad():
             torch.testing.assert_close(gm_no_rope(x, attn_mask=mask), m(x, attn_mask=mask))
             torch.testing.assert_close(gm_rope(x, rope=rope, attn_mask=mask), m(x, rope=rope, attn_mask=mask))
@@ -596,9 +594,17 @@ def test_attention_flex_parity_fx_and_validation():
     _, ev_nodes = get_graph_node_names(_Wrap())
     assert 'attn.softmax' in ev_nodes and 'attn.attn_drop' in ev_nodes
 
-    # Validation & factory checks
-    eva_flex_from_cls = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
-    assert isinstance(eva_flex_from_cls, AttentionFlex) and eva_flex_from_cls.q_bias is not None
+
+def test_attention_flex_factory_and_validation():
+    from functools import partial
+    from timm.layers import AttentionFlex, create_self_attn, dispatch_attention, get_self_attn
+    from timm.layers.attention_flex import has_flex, has_varlen
+
+    legacy = create_self_attn(dim=64, num_heads=4, attn_layer='legacy', attn_backend='eager')
+    assert not legacy.fused_attn
+    q = torch.randn(1, 4, 8, 16)
+    with pytest.raises(ValueError, match='fused attention backend'):
+        dispatch_attention('eager', q, q, q)
     m_drop = AttentionFlex(64, num_heads=4, attn_drop=0.1)
     with pytest.raises(ValueError):
         m_drop.attn_backend = 'unknown'
@@ -614,7 +620,6 @@ def test_attention_flex_parity_fx_and_validation():
             get_self_attn('standard', attn_backend='flex', use_flex=False)
 
     # Explicit AttentionFlex class and partial(AttentionFlex, ...) preserve EVA k_bias=False and attn_backend
-    from functools import partial
     eva_cls_attn = get_self_attn('eva', attn_layer=AttentionFlex)(64, num_heads=4, qkv_bias=True)
     assert eva_cls_attn.q_bias is not None and eva_cls_attn.k_bias is not None
     eva_partial = get_self_attn(
@@ -630,22 +635,28 @@ def test_attention_flex_parity_fx_and_validation():
         )
         assert flex_partial(64, num_heads=4).attn_backend == 'flex'
 
-    # Mismatched structured masks & flex + is_causal
-    if torch.cuda.is_available() and has_flex and has_varlen:
-        xc = torch.randn(2, 8, 64, device='cuda', dtype=torch.bfloat16)
-        valid = torch.ones(2, 8, dtype=torch.bool, device='cuda')
-        valid[1, 5:] = False
-        meta = build_varlen_meta(valid)
-        bmask = build_flex_padding_mask(valid, symmetric=True)
-        mf = AttentionFlex(64, num_heads=4, attn_backend='flex').cuda().to(torch.bfloat16).eval()
-        mv = AttentionFlex(64, num_heads=4, attn_backend='varlen').cuda().to(torch.bfloat16).eval()
-        with torch.no_grad():
-            with pytest.raises(TypeError, match='VarlenMeta'):
-                mf(xc, attn_mask=meta)
-            with pytest.raises(TypeError, match='BlockMask'):
-                mv(xc, attn_mask=bmask)
-            with pytest.raises(AssertionError, match='is_causal'):
-                mf(xc, attn_mask=bmask, is_causal=True)
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='requires CUDA')
+def test_attention_flex_structured_mask_validation():
+    from timm.layers import AttentionFlex, build_flex_padding_mask, build_varlen_meta
+    from timm.layers.attention_flex import has_flex, has_varlen
+    if not (has_flex and has_varlen):
+        pytest.skip('requires flex and varlen attention')
+
+    xc = torch.randn(2, 8, 64, device='cuda', dtype=torch.bfloat16)
+    valid = torch.ones(2, 8, dtype=torch.bool, device='cuda')
+    valid[1, 5:] = False
+    meta = build_varlen_meta(valid)
+    bmask = build_flex_padding_mask(valid, symmetric=True)
+    mf = AttentionFlex(64, num_heads=4, attn_backend='flex').cuda().to(torch.bfloat16).eval()
+    mv = AttentionFlex(64, num_heads=4, attn_backend='varlen').cuda().to(torch.bfloat16).eval()
+    with torch.no_grad():
+        with pytest.raises(TypeError, match='VarlenMeta'):
+            mf(xc, attn_mask=meta)
+        with pytest.raises(TypeError, match='BlockMask'):
+            mv(xc, attn_mask=bmask)
+        with pytest.raises(AssertionError, match='is_causal'):
+            mf(xc, attn_mask=bmask, is_causal=True)
 
 
 @pytest.mark.parametrize('symmetric', [False, True])

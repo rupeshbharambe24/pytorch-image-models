@@ -1571,6 +1571,8 @@ def test_naflexvit_attn_backends_match_sdpa(cfg_name, backend):
     torch.manual_seed(0)
     ref_model = NaFlexVit(cfg=NaFlexVitCfg(**base), num_classes=0).cuda().eval()
     model = NaFlexVit(cfg=NaFlexVitCfg(**base, attn_backend=backend), num_classes=0).cuda().eval()
+    # A nonzero norm bias exposes accidental normalization of unpacked padding.
+    torch.nn.init.constant_(ref_model.norm.bias, 0.2)
     model.load_state_dict(ref_model.state_dict())
     inputs = {k: v.cuda() for k, v in _naflex_attn_backend_inputs().items()}
     valid = torch.cat([inputs['patch_valid'].new_ones(3, model.num_prefix_tokens), inputs['patch_valid']], dim=1)
@@ -1584,6 +1586,7 @@ def test_naflexvit_attn_backends_match_sdpa(cfg_name, backend):
         with torch.autocast('cuda', dtype=torch.bfloat16, enabled=half):
             actual = model.forward_features(**inputs)['patches'].float()
             actual_int = model.forward_intermediates(inputs, indices=2, output_fmt='NLC', output_dict=True)
+    torch.testing.assert_close(actual_int['image_features'].float(), actual)
     torch.testing.assert_close(actual[valid], expected[valid], atol=atol, rtol=0)
     for a, e in zip(actual_int['image_intermediates'], expected_int['image_intermediates']):
         pv = inputs['patch_valid']
@@ -1919,9 +1922,13 @@ def test_vit_and_eva_attention_flex_and_varlen_blocked():
         Eva(img_size=64, patch_size=16, embed_dim=64, depth=1, num_heads=4, attn_layer='diff')
 
     # Standalone Block supports attn_backend uniformly with EvaBlock, and __init__ eager syncs attn_pool
+    from timm.models.eva import EvaBlock, EvaBlockPostNorm
     from timm.models.vision_transformer import Block
-    blk = Block(64, num_heads=4, attn_backend='eager')
-    assert isinstance(blk.attn, AttentionFlex) and blk.attn.attn_backend == 'eager'
+    for block in (Block, EvaBlock, EvaBlockPostNorm):
+        blk = block(64, num_heads=4, attn_backend='eager')
+        assert isinstance(blk.attn, AttentionFlex) and blk.attn.attn_backend == 'eager'
+        legacy = block(64, num_heads=4, attn_layer='legacy', attn_backend='eager')
+        assert not legacy.attn.fused_attn
     vit_map = VisionTransformer(
         img_size=64, patch_size=16, embed_dim=64, depth=1, num_heads=4,
         global_pool='map', attn_backend='eager')
@@ -2010,6 +2017,8 @@ def test_naflexvit_mixed_rope_dict_input():
     with torch.no_grad():
         out = model(batch)
         assert out.shape == (2, model.num_classes) and torch.isfinite(out).all()
+        features, intermediates = model.forward_intermediates(batch, indices=[0], stop_early=True, output_fmt='NLC')
+        torch.testing.assert_close(features[:, model.num_prefix_tokens:], model.norm(intermediates[0]))
         for i in range(2):
             single = {k: v[i:i + 1] for k, v in batch.items()}
             torch.testing.assert_close(model(single), out[i:i + 1], atol=1e-5, rtol=1e-5)
